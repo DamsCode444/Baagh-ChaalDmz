@@ -46,7 +46,10 @@ async function createServer(options) {
     } catch { res.status(503).json({ok:false}); }
     finally { clearTimeout(timer); }
   });
-  app.get("/", (req, res) => res.sendFile(path.join(root, "index.html")));
+  // The checked-in HTML is also the standalone GitHub Pages game.
+  const boardHtml = require("node:fs").readFileSync(path.join(root, "index.html"), "utf8")
+    .replace("<!-- game-server -->", '<script src="/socket.io/socket.io.js"></script>');
+  app.get("/", (req, res) => res.type("html").send(boardHtml));
   const dashboard = path.join(root,"public","dashboard");
   app.use("/dashboard/assets",express.static(path.join(dashboard,"assets")));
   app.get(["/dashboard","/collection","/history","/friends","/leaderboard","/settings","/tournaments","/watch","/profile/:name","/replay/:game"],

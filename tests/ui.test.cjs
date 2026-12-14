@@ -23,6 +23,22 @@ function localUi(t, mySide = "goat") {
   return { win, pending, advance(time) { now = time; for (const [key, timer] of [...pending]) if (timer.due <= now) { pending.delete(key); timer.fn(); } },
     click(p) { win.document.querySelector(`[data-p="${p}"]`).click(); }, state() { return JSON.parse(win.eval("JSON.stringify(game)")); } };
 }
+test("the static board stays local even with an invitation URL", async t => {
+  const dom = new JSDOM(html, {url:"https://example.github.io/game/?room=ABCDEFGH", runScripts:"outside-only"});
+  t.after(() => dom.window.close());
+  const requests = [];
+  dom.window.fetch = async url => { requests.push(url); return {}; };
+  for (const file of [...scripts, "hub.js"])
+    vm.runInContext(fs.readFileSync(path.join(root, "js", file), "utf8"), dom.getInternalVMContext());
+  const doc = dom.window.document;
+  assert.equal(doc.querySelector('script[src*="socket.io"]'), null);
+  assert.equal(doc.querySelector("#mode").value, "cpu");
+  assert.equal(doc.querySelector("#mode option[value=online]"), null);
+  assert.ok(doc.querySelector(".dashLink").hidden && doc.querySelector("#clubOpen").hidden);
+  assert.equal(doc.querySelectorAll(".point").length, 25);
+  assert.deepEqual(requests, []);
+});
+
 test("reset cancels the previous computer timer and gives the new match its own delay", t => {
   const ui = localUi(t, "tiger"); ui.advance(500); ui.win.document.getElementById("new").click();
   ui.advance(600); assert.equal(ui.state().goatsInHand, 20);

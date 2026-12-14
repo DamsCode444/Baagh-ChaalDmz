@@ -12,7 +12,7 @@
 <body>
 
 <header class="mast"><h1><svg class="mark" viewBox="0 0 36 36" aria-hidden="true"><path d="M18 2 34 18 18 34 2 18Z M10 10V26H26V10Z M2 18H34 M18 2V34 M10 10L26 26M26 10L10 26" fill="none" stroke="currentColor" stroke-width="1.6"/></svg> Baagh-Chaal</h1>
-  <nav><a href="/dashboard" class="dashLink">Dashboard</a><button class="secondary" id="sound" type="button">Sound off</button>
+  <nav><span id="localMode" hidden>Local play</span><a href="/dashboard" class="dashLink">Dashboard</a><button class="secondary" id="sound" type="button">Sound off</button>
   <button id="clubOpen" type="button">Player hub</button></nav></header>
 
 <!-- ORDER MATTERS: board first, then controls, then rules.
@@ -101,7 +101,7 @@
       <li>Goats: trap every tiger so none can move.</li>
       <li>Draw: the same position happens <span data-rule="repeatsForDraw"></span> times.</li>
     </ul>
-    <h4>Online play</h4>
+    <h4 id="onlineGuide">Online play</h4>
     <p>Create a room and share its invite link, or enter a friend's room code. Goats move first. Leaving an active match counts as resignation. Private games pause for up to 90 seconds by default if a player disconnects. The connected player then wins. A private rematch swaps sides if both players accept. Ranked games have a 10-minute clock per side that keeps running during disconnects.</p>
   </details>
 
@@ -155,7 +155,7 @@
 <script src="js/rules.js"></script>  <!-- the game rules (no screen code) -->
 <script src="js/ai.js"></script>     <!-- the computer player -->
 <script src="js/controller.js"></script>
-<script src="/socket.io/socket.io.js"></script>
+<!-- game-server -->
 <script src="js/multiplayer.js"></script>
 <script src="js/ui.js"></script>     <!-- screen + clicks (no rules) -->
 <script src="js/hub.js"></script>

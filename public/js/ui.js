@@ -479,7 +479,15 @@ const invitedRoom = new URLSearchParams(window.location.search).get("room");
 const params=new URLSearchParams(location.search);
 const rankedCode=params.get('seat');
 if(params.has('rules')) { $('about').open=true; $('about').scrollIntoView?.(); }
-if (rankedCode || params.get('mode')==='online' || watchCode || invitedRoom || Multiplayer.hasSavedSeat()) {
+if (!Multiplayer.state.available) {
+  $("mode").querySelector('[value="online"]').remove();
+  $("clubOpen").hidden = true;
+  for (const link of document.querySelectorAll(".dashLink")) link.hidden = true;
+  $("localMode").hidden = false;
+  $("onlineGuide").textContent = "Local play";
+  $("onlineGuide").nextElementSibling.textContent =
+    "Play against the computer or take turns on this device. Accounts and online matches require the Baagh-Chaal server.";
+} else if (rankedCode || params.get('mode')==='online' || watchCode || invitedRoom || Multiplayer.hasSavedSeat()) {
   $("mode").value = "online"; previousMode = "online"; if (invitedRoom) $("roomCode").value = invitedRoom.toUpperCase();
 }
 resetLocal();

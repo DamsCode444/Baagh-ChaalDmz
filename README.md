@@ -19,6 +19,12 @@ npm start
 
 Open [the board](http://localhost:3000) or [the dashboard](http://localhost:3000/dashboard). Online play requires the Node server. Local and computer modes can still run without a network connection.
 
+## GitHub Pages
+
+[Play on GitHub Pages](https://damscode444.github.io/Baagh-ChaalDmz/) against the computer or a second player on the same device. Publish the repository root to serve this version. It needs no database or build step.
+
+For accounts, the dashboard, private rooms and ranked games, deploy the [Node application](#deployment-checklist) on a WebSocket-capable host and open its HTTPS URL. Express adds the Socket.IO client when serving the board. GitHub Pages cannot run the API or the game server. Keep database credentials in the server environment.
+
 ## Player dashboard
 
 The React and TypeScript app in `dashboard/` uses Vite, Tailwind CSS and Framer Motion. Both `npm start` and `npm run dev` build it before starting Express. For live development run `npm run dashboard:watch` in a second terminal and refresh the browser after changes. Edit the board in the root HTML, JS and CSS files. Run `npm run build` to regenerate the full static site under `public/`.

@@ -1,4 +1,5 @@
 (() => {
+  if (!Multiplayer.state.available) return;
   const club = $("club"),
     auth = $("auth"),
     message = $("clubMessage");

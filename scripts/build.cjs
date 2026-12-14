@@ -10,7 +10,7 @@ for (const folder of ["js", "css", "img"])
 let html = fs.readFileSync("index.html", "utf8");
 if (origin) {
   html = html
-    .replace('src="/socket.io/socket.io.js"', 'src="' + origin + '/socket.io/socket.io.js"')
+    .replace("<!-- game-server -->", '<script src="' + origin + '/socket.io/socket.io.js"></script>')
     .replace(
       '<script src="js/multiplayer.js">',
       "<script>window.GAME_ORIGIN=" + JSON.stringify(origin) + '</script>\n<script src="js/multiplayer.js">',
