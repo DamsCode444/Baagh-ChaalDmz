@@ -1,6 +1,8 @@
 const { AsyncLocalStorage } = require("node:async_hooks");
 const { performance: gamePerformance } = require("node:perf_hooks");
 const fs = require("node:fs");
+const crypto = require("node:crypto");
+const logKey = crypto.randomBytes(32);
 const path = require("node:path");
 const levels = { debug: 10, info: 20, warn: 30, error: 40, silent: Infinity };
 const allowed = new Set(["trace", "socket", "event", "room", "request", "transport", "reason", "durationMs", "waitMs",
@@ -14,7 +16,9 @@ function createLogger({ level = "info", filePath, writer = (line, severity) => s
   let output;
   if (filePath && threshold !== Infinity) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    output = fs.createWriteStream(filePath, { flags: "a" });
+    if (fs.existsSync(filePath) && fs.statSync(filePath).size >= 10*1024*1024)
+      fs.renameSync(filePath,filePath+".previous");
+    output = fs.createWriteStream(filePath, { flags: "a",mode:0o600 });
     output.on("error", error => writer(JSON.stringify({ time: new Date().toISOString(), level: "error", message: "logging.file.failed", ...errorDetails(error) }), "error"));
   }
   function log(severity, event, fields = {}) {
@@ -24,11 +28,12 @@ function createLogger({ level = "info", filePath, writer = (line, severity) => s
     // URLs, names, auth tokens, seat credentials, or exception messages.
     for (const [key, value] of Object.entries({ ...context.getStore(), ...fields })) {
       if (!allowed.has(key) || value === undefined || value === null) continue;
-      if (typeof value === "string") entry[key] = value.slice(0, 120);
+      if(key==="room") entry.room=crypto.createHmac("sha256",logKey).update(String(value)).digest("hex").slice(0,12);
+      else if (typeof value === "string") entry[key] = value.slice(0, 120);
       else if (typeof value === "number" && Number.isFinite(value) || typeof value === "boolean") entry[key] = value;
     }
     writer(JSON.stringify(entry), severity);
-    if (output && !output.destroyed) output.write(JSON.stringify(entry) + "\n");
+    if (output && !output.destroyed && !output.writableNeedDrain) output.write(JSON.stringify(entry) + "\n");
   }
   return {
     debug: (event, fields) => log("debug", event, fields), info: (event, fields) => log("info", event, fields),

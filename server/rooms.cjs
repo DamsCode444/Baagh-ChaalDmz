@@ -11,7 +11,7 @@ function publicRoom(room) {
   const { positionCounts, ...game } = room.game;
   return {
     code: room.code, gameId: room.gameId, status: room.status, version: room.version,
-    moveNumber: room.moveNumber, game, updatedAt: room.updatedAt, expiresAt: room.expiresAt,
+    moveNumber: room.moveNumber, game, clock:room.clock, cup:room.cup, updatedAt: room.updatedAt, expiresAt: room.expiresAt,
     players: room.players.map(p => ({ id: p.id, name: p.name, side: p.side,
       connected: p.connected, left: p.left, disconnectDeadline: p.disconnectDeadline })),
     rematchVotes: [...room.rematchVotes]
@@ -44,6 +44,8 @@ class RoomService {
   constructor(store, io, options = {}) {
     this.store = store; this.io = io; this.rooms = new Map(); this.queues = new Map();
     this.moveReceipts = new Map();
+    this.losses = new Map();
+    this.lobbyIndex = new Map();
     this.creatingRooms = 0;
     this.logger = options.logger || silentLogger;
     this.lobbyAttempts = new Map();
@@ -55,7 +57,8 @@ class RoomService {
     const previous = this.queues.get(code) || Promise.resolve();
     const waiting = this.queues.has(code), received = Date.now();
     if (waiting) this.logger.info("room.queued", { room: code.startsWith("_create:") ? undefined : code });
-    const task = previous.catch(() => {}).then(() => {
+    const task = previous.catch(() => {}).then(async () => {
+      if (this.rooms.has(code)) await this.reconcile(code);
       if (waiting) this.logger.info("room.queue.started", { room: code.startsWith("_create:") ? undefined : code, waitMs: Date.now() - received });
       return work();
     });
@@ -68,17 +71,37 @@ class RoomService {
     const now = this.now();
     await this.store.purgeExpired(now);
     for (const saved of await this.store.loadAll(now)) {
-      this.rooms.set(saved.code, saved);
+      if (saved.status === "closed") continue;
+      this.cache(saved);
+      if(saved.clock && this.due(saved,now)) {
+        const ended=clone(saved);
+        for (const p of ended.players) { p.connected=false; p.socketId=null; }
+        this.finishExpired(ended);
+        await this.commit(ended,saved.version);
+        continue;
+      }
+      if (!saved.players.some(p => p.connected)) continue;
       const room = clone(saved);
       for (const player of room.players) {
         player.connected = false; player.socketId = null;
-        if (!player.left && ["active", "paused"].includes(room.status)) {
+        if (!room.clock && !player.left && ["active", "paused"].includes(room.status)) {
           player.disconnectDeadline = player.disconnectDeadline || now + this.graceMs;
         }
       }
-      if (["active", "paused"].includes(room.status)) room.status = "paused";
+      if (!room.clock && ["active", "paused"].includes(room.status)) room.status = "paused";
       await this.commit(room, saved.version, null, false);
     }
+  }
+  cache(room) {
+    if (room.status === "closed") { this.forget(room); return; }
+    this.rooms.set(room.code, room);
+    for (const p of room.players) if (p.lobbyRequest)
+      this.lobbyIndex.set(p.lobbyRequest.event + ":" + p.lobbyRequest.id, room.code);
+  }
+  forget(room) {
+    this.rooms.delete(room.code);
+    for (const p of room.players) if (p.lobbyRequest)
+      this.lobbyIndex.delete(p.lobbyRequest.event + ":" + p.lobbyRequest.id);
   }
   get(code) {
     const room = this.rooms.get(code);
@@ -91,6 +114,7 @@ class RoomService {
     if (request.roomId !== undefined) requireValue(roomCode(request.roomId) === room.code, "NOT_IN_ROOM");
     const player = room.players.find(p => p.id === socket.data.playerId);
     requireValue(player && !player.left && player.connected && player.socketId === socket.id, "NOT_IN_ROOM");
+    if (room.clock) requireValue(socket.account?.id===player.user,"INVALID_SESSION");
     return { room, player };
   }
   receiptKey(code, gameId, playerId, moveId) { return JSON.stringify([code, gameId, playerId, moveId]); }
@@ -128,8 +152,7 @@ class RoomService {
     if (event === "room:create" && !ownsRoomQueue) {
       // Creation has its own queue, but recovering an existing seat must also
       // serialize with joins, moves and disconnects in that room.
-      const code = attempted?.room.code || [...this.rooms.values()].find(room => room.players.some(player =>
-        player.lobbyRequest?.id === request.requestId && player.lobbyRequest.event === event))?.code;
+      const code = attempted?.room.code || this.lobbyIndex.get(key);
       return code ? this.exclusive(code, () => this.recoverLobby(socket, event, request, fingerprint, true)) : null;
     }
     if (attempted) {
@@ -138,10 +161,9 @@ class RoomService {
       requireValue(player.lobbyRequest.fingerprint === fingerprint, "REQUEST_ID_REUSED");
       // A retry after a lost database response must check the original room.
       const current = await this.store.get(attempted.room.code);
-      if (current) this.rooms.set(current.code, current);
+      if (current) this.cache(current);
     }
-    const saved = [...this.rooms.values()].find(room => room.players.some(player => player.lobbyRequest?.id === request.requestId
-      && player.lobbyRequest.event === event));
+    const saved = this.rooms.get(this.lobbyIndex.get(key));
     if (!saved) return null;
     const found = saved.players.find(player => player.lobbyRequest?.id === request.requestId && player.lobbyRequest.event === event);
     requireValue(found.tokenHash === hash(request.recoveryToken), "INVALID_SESSION");
@@ -161,6 +183,8 @@ class RoomService {
   async commit(room, expectedVersion, move = null, renewExpiry = true) {
     room.version = expectedVersion + 1; room.updatedAt = this.now();
     if (renewExpiry) room.expiresAt = room.updatedAt + this.ttlMs;
+    if (room.clock && room.status==="active")
+      room.expiresAt=Math.max(room.expiresAt,room.clock.since+room.clock[room.game.turn]+1);
     const response = { ok: true, room: publicRoom(room) };
     if (move) move.response = response;
     try { await this.store.save(room, expectedVersion, move); }
@@ -171,7 +195,7 @@ class RoomService {
       try {
         const current = await this.store.get(room.code);
         if (current && current.version !== expectedVersion) {
-          this.rooms.set(room.code, current);
+          this.cache(current);
           this.io.to(channel(room.code)).emit("room:state", publicRoom(current));
           if (!move && JSON.stringify(current) === JSON.stringify(room)) return { ok: true, room: publicRoom(current) };
         }
@@ -184,7 +208,7 @@ class RoomService {
       }
       throw error;
     }
-    this.rooms.set(room.code, room);
+    this.cache(room);
     if (move) this.rememberMove(room, move, response);
     this.io.to(channel(room.code)).emit("room:state", response.room);
     return response;
@@ -222,9 +246,10 @@ class RoomService {
           if (this.rooms.has(code)) { if (pending) this.lobbyAttempts.delete(key); continue; }
           const seat = makePlayer(request.side, name, socket.id, request.recoveryToken), now = this.now();
           const room = pending ? clone(pending.room) : { code, gameId: crypto.randomUUID(), status: "waiting", version: 0, moveNumber: 0,
-            players: [seat.player], game: Rules.newGame(), rematchVotes: [], startedAt: null, finishedAt: null,
+            players: [seat.player], actions:[], game: Rules.newGame(), rematchVotes: [], startedAt: null, finishedAt: null,
             createdAt: now, updatedAt: now, expiresAt: now + this.ttlMs };
           const player = room.players[0], token = request.recoveryToken || seat.token;
+          if (socket.account) { player.user=socket.account.id; player.name=socket.account.name; }
           this.rememberLobby("room:create", request, fingerprint, room, player);
           let created;
           try { created = await this.store.create(room); }
@@ -240,7 +265,7 @@ class RoomService {
             if (pending) { const recovered = await this.recoverLobby(socket, "room:create", request, fingerprint); if (recovered) return recovered; }
             this.lobbyAttempts.delete(key); continue; // A confirmed primary-key collision.
           }
-          this.rooms.set(code, room);
+          this.cache(room);
           if (pending && player.socketId !== socket.id) return this.recoverLobby(socket, "room:create", request, fingerprint);
           return this.bindLobby(socket, "room:create", request, fingerprint, room, player, token);
         }
@@ -264,6 +289,7 @@ class RoomService {
       const room = clone(saved);
       const side = room.players[0].side === "goat" ? "tiger" : "goat";
       const { token, player } = makePlayer(side, name, socket.id, request.recoveryToken);
+      if (socket.account) { player.user=socket.account.id; player.name=socket.account.name; }
       room.players.push(player); room.startedAt = this.now();
       room.status = room.players.every(p => p.connected) ? "active" : "paused";
       if (room.status === "paused") for (const p of room.players) if (!p.connected) p.disconnectDeadline = this.now() + this.graceMs;
@@ -278,11 +304,14 @@ class RoomService {
     requireValue(!socket.data.roomCode || socket.data.roomCode === code, "ALREADY_IN_ROOM");
     requireValue(typeof request.playerId === "string" && typeof request.resumeToken === "string"
       && /^[a-f0-9]{64}$/.test(request.resumeToken), "INVALID_SESSION");
+    const late = this.due(this.get(code), this.now()) && this.get(code).players.some(p =>
+      p.id === request.playerId && p.disconnectDeadline != null && p.disconnectDeadline <= this.now());
     return this.exclusive(code, async () => {
       const saved = this.get(code);
       const found = saved.players.find(p => p.id === request.playerId && !p.left);
       requireValue(found && crypto.timingSafeEqual(Buffer.from(found.tokenHash, "hex"), Buffer.from(hash(request.resumeToken), "hex")), "INVALID_SESSION");
       requireValue(saved.status !== "closed", "ROOM_CLOSED");
+      requireValue(!late, "SESSION_EXPIRED");
       requireValue(saved.status !== "paused" || found.disconnectDeadline === null || found.disconnectDeadline > this.now(), "SESSION_EXPIRED");
       const room = clone(saved), player = room.players.find(p => p.id === found.id);
       const oldSocket = player.socketId && this.io.sockets.sockets.get(player.socketId);
@@ -293,6 +322,37 @@ class RoomService {
         oldSocket.data = {}; oldSocket.emit("session:replaced"); oldSocket.disconnect(true);
       }
       return this.bind(socket, room, player);
+    });
+  }
+  async watch(socket,request) {
+    requireValue(!socket.data.roomCode,"ALREADY_IN_ROOM");
+    payload(request, ["roomId"]);
+    const code=roomCode(request.roomId);
+    const first=await this.store.get(code);
+    requireValue(first?.clock && first.expiresAt>this.now(),"ROOM_CLOSED");
+    await socket.join(channel(code));
+    // Re-read after subscribing so a concurrent move cannot be missed.
+    const room=await this.store.get(code).catch(()=>null);
+    if (!room?.clock || room.gameId!==first.gameId) {
+      await socket.leave(channel(code));
+      requireValue(false,"ROOM_CLOSED");
+    }
+    socket.data.roomCode=code; socket.data.watching=true;
+    return {ok:true,room:publicRoom(room),player:{id:null,side:"spectator"}};
+  }
+  async takeSeat(socket,request) {
+    payload(request, ["roomId"]);
+    requireValue(socket.account && !socket.data.roomCode,"INVALID_SESSION");
+    const code=roomCode(request.roomId);
+    return this.exclusive(code, async()=>{
+      const saved = this.get(code), room=clone(saved);
+      const player=room.players.find(p=>p.user===socket.account.id && !p.left);
+      requireValue(player && room.clock,"INVALID_SESSION");
+      const old=this.io.sockets.sockets.get(player.socketId);
+      player.connected=true; player.socketId=socket.id; player.disconnectDeadline=null;
+      await this.commit(room,saved.version);
+      if(old && old!==socket){old.data={};old.emit("session:replaced");old.disconnect(true);}
+      return this.bind(socket,room,player);
     });
   }
   async sync(socket, request) {
@@ -309,6 +369,7 @@ class RoomService {
     requireValue(code, "NOT_IN_ROOM");
     return this.exclusive(code, async () => {
       const { room: saved, player } = this.member(socket, request);
+
       requireValue(saved.gameId === request.gameId, "STALE_GAME");
       const fingerprint = JSON.stringify({ from: request.from, to: request.to, expectedVersion: request.expectedVersion });
       const key = this.receiptKey(saved.code, saved.gameId, player.id, request.moveId);
@@ -321,7 +382,7 @@ class RoomService {
         requireValue(previous.request === fingerprint, "MOVE_ID_REUSED");
         if (previous.response.room.version > saved.version) {
           const current = await this.store.get(saved.code);
-          if (current) { this.rooms.set(saved.code, current); this.io.to(channel(saved.code)).emit("room:state", publicRoom(current)); }
+          if (current) { this.cache(current); this.io.to(channel(saved.code)).emit("room:state", publicRoom(current)); }
         }
         return previous.response;
       }
@@ -330,12 +391,20 @@ class RoomService {
       requireValue(saved.game.turn === player.side, "NOT_YOUR_TURN");
       const room = clone(saved);
       const action = Rules.play(room.game, { from: request.from, to: request.to });
+      room.actions?.push(action);
+      if (room.clock) {
+        room.clock[player.side] -= this.now()-room.clock.since;
+        room.clock.since = this.now();
+      }
       room.moveNumber++;
       if (room.game.winner) { room.status = "finished"; room.finishedAt = this.now(); }
       return this.commit(room, saved.version, { playerId: player.id, id: request.moveId, request: fingerprint, action });
     });
   }
   finish(room, winner, reason) {
+    if (room.clock && reason !== "timeout") {
+      room.clock[room.game.turn] = Math.max(0,room.clock[room.game.turn] - (this.now()-room.clock.since));
+    }
     room.game.winner = winner; room.game.resultReason = reason;
     room.status = "finished"; room.finishedAt = this.now(); room.rematchVotes = [];
   }
@@ -357,12 +426,13 @@ class RoomService {
     return this.exclusive(code, async () => {
       const { room: saved, player } = this.member(socket, request);
       requireValue(saved.gameId === request.gameId, "STALE_GAME");
+      requireValue(!saved.clock, "ROOM_CLOSED");
       requireValue(saved.status === "finished", "GAME_NOT_FINISHED");
       requireValue(saved.players.length === 2 && saved.players.every(p => p.connected && !p.left), "OPPONENT_OFFLINE");
       if (saved.rematchVotes.includes(player.id)) return { ok: true, room: publicRoom(saved) };
       const room = clone(saved); room.rematchVotes.push(player.id);
       if (room.rematchVotes.length === 2) {
-        room.game = Rules.newGame(); room.gameId = crypto.randomUUID(); room.moveNumber = 0;
+        room.actions=[]; room.game = Rules.newGame(); room.gameId = crypto.randomUUID(); room.moveNumber = 0;
         room.status = "active"; room.startedAt = this.now(); room.finishedAt = null; room.rematchVotes = [];
         for (const p of room.players) p.side = p.side === "goat" ? "tiger" : "goat";
       }
@@ -371,7 +441,12 @@ class RoomService {
   }
   async leave(socket, request) {
     payload(request, ["roomId"]);
-    const code = socket.data.roomCode; requireValue(code, "NOT_IN_ROOM");
+    const code = socket.data.roomCode;
+    if (socket.data.watching) {
+      await socket.leave(channel(code)); socket.data={departed:code}; return {ok:true};
+    }
+    if (!code && socket.data.departed === request.roomId) return { ok: true };
+    requireValue(code, "NOT_IN_ROOM");
     return this.exclusive(code, async () => {
       const { room: saved, player: original } = this.member(socket, request);
       const room = clone(saved), player = room.players.find(p => p.id === original.id);
@@ -380,49 +455,77 @@ class RoomService {
       player.left = true; player.connected = false; player.socketId = null; player.disconnectDeadline = null;
       if (room.players.every(p => p.left)) room.status = "closed";
       const response = await this.commit(room, saved.version);
-      await socket.leave(channel(code)); socket.data = {};
+      await socket.leave(channel(code)); socket.data = { departed: code };
       return response;
     });
   }
   async disconnected(socket) {
-    if (this.closing || !socket.data.roomCode) return;
-    const code = socket.data.roomCode, id = socket.data.playerId;
-    return this.exclusive(code, async () => {
-      const saved = this.rooms.get(code);
-      if (!saved) return;
-      const original = saved.players.find(p => p.id === id);
-      if (!original || original.socketId !== socket.id || original.left) return;
-      const room = clone(saved), player = room.players.find(p => p.id === id);
-      player.connected = false; player.socketId = null;
-      if (["active", "paused"].includes(room.status)) {
-        player.disconnectDeadline = this.now() + this.graceMs; room.status = "paused";
+    if (this.closing || !socket.data.roomCode || socket.data.watching) return;
+    const code = socket.data.roomCode;
+    if (!this.rooms.has(code)) return;
+    if (!this.losses.has(code)) this.losses.set(code, new Map());
+    this.losses.get(code).set(socket.id, this.now());
+    return this.exclusive(code, () => {});
+  }
+  due(room, at) {
+    if (room.clock && room.status==="active") return room.clock.since + room.clock[room.game.turn] <= at;
+    return room.status === "paused" && room.players.some(p =>
+      !p.connected && p.disconnectDeadline != null && p.disconnectDeadline <= at);
+  }
+  // Under the room queue only. A failed save keeps the original loss timestamp.
+  async reconcile(code) {
+    let saved = this.rooms.get(code);
+    const losses = this.losses.get(code);
+    if (losses) {
+      for (const [socketId, at] of losses) {
+        const room = clone(saved);
+        const player = room.players.find(p => p.socketId === socketId && !p.left);
+        if (player) {
+          if (this.due(room, at)) this.finishExpired(room);
+          player.connected = false; player.socketId = null;
+          if (!room.clock && ["active", "paused"].includes(room.status)) {
+            player.disconnectDeadline = at + this.graceMs; room.status = "paused";
+          }
+          room.rematchVotes = [];
+          await this.commit(room, saved.version);
+          saved = this.rooms.get(code);
+        }
+        losses.delete(socketId);
       }
-      room.rematchVotes = [];
-      await this.commit(room, saved.version);
-    });
+      this.losses.delete(code);
+    }
+    if (this.due(saved, this.now())) {
+      const next = clone(saved);
+      this.finishExpired(next);
+      await this.commit(next, saved.version);
+    }
+  }
+  finishExpired(room) {
+    if (room.clock) {
+      room.clock[room.game.turn]=0;
+      return this.finish(room, room.game.turn==="goat"?"Tigers":"Goats","timeout");
+    }
+    const online = room.players.find(p => p.connected && !p.left);
+    this.finish(room, online ? (online.side === "tiger" ? "Tigers" : "Goats") : "Draw",
+      online ? "disconnect" : "abandoned");
   }
   async sweep() {
     if (this.closing) return;
     const now = this.now();
     for (const [code, candidate] of this.rooms) {
       if (this.closing) break;
-      if (candidate.expiresAt > now && !(candidate.status === "paused" && candidate.players.some(p => !p.connected && p.disconnectDeadline !== null && p.disconnectDeadline <= now))) continue;
-      await this.exclusive(code, async () => {
-        const saved = this.rooms.get(code); if (!saved) return;
-        if (saved.expiresAt <= this.now()) {
-          await this.store.remove(code); this.rooms.delete(code);
-          for (const socket of this.io.sockets.sockets.values()) if (socket.data.roomCode === code) {
-            socket.data = {}; await socket.leave(channel(code)); socket.emit("room:expired");
+      if (candidate.expiresAt > now && !this.losses.has(code) && !this.due(candidate, now)) continue;
+      try {
+        await this.exclusive(code, async () => {
+          const room = this.rooms.get(code);
+          if (!room || room.expiresAt > this.now()) return;
+          await this.store.remove(code); this.forget(room);
+          for (const id of this.io.sockets.adapter.rooms.get(channel(code)) || []) {
+            const socket = this.io.sockets.sockets.get(id);
+            if (socket) { socket.data = {}; await socket.leave(channel(code)); socket.emit("room:expired"); }
           }
-          return;
-        }
-        if (saved.status !== "paused") return;
-        const expired = saved.players.filter(p => !p.connected && p.disconnectDeadline !== null && p.disconnectDeadline <= this.now());
-        if (!expired.length) return;
-        const room = clone(saved), online = room.players.find(p => p.connected && !p.left);
-        this.finish(room, online ? (online.side === "tiger" ? "Tigers" : "Goats") : "Draw", online ? "disconnect" : "abandoned");
-        await this.commit(room, saved.version);
-      });
+        });
+      } catch (error) { this.logger.error("room.cleanup.failed", errorDetails(error)); }
     }
   }
   async drain() {
@@ -431,4 +534,4 @@ class RoomService {
     while (this.queues.size) await Promise.allSettled([...this.queues.values()]);
   }
 }
-module.exports = { RoomService, publicRoom, roomCode };
+module.exports = { RoomService, publicRoom, roomCode, makePlayer, ALPHABET };

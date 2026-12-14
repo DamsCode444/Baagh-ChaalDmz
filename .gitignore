@@ -4,6 +4,7 @@ node_modules/
 !.env.example
 .data/
 coverage/
+public/dashboard/
 *.log
 test-results/
 

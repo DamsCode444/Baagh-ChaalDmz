@@ -64,3 +64,20 @@ test("an insert failure rolls back every write in the move batch", async t => {
   const match = await store.client.execute("SELECT state_json FROM baagh_chaal_matches");
   assert.deepEqual(JSON.parse(match.rows[0].state_json), room.game);
 });
+
+test("encrypted snapshots restore ratings once and reject alteration or a populated target",async t=>{
+  const {snapshot,restore}=require("../scripts/snapshot.cjs");
+  const source=new RoomStore({url:":memory:"}),target=new RoomStore({url:":memory:"});
+  t.after(async()=>{await source.close();await target.close();});
+  await source.init();
+  await source.client.batch(["INSERT INTO bc_users(id,name) VALUES('g','Goat'),('t','Tiger')",
+    "INSERT INTO bc_history(game,goat,tiger,delta) VALUES('game','g','t',16)",
+    "INSERT INTO bc_sessions(hash,user,expires) VALUES('obsolete','g',0)"],"write");
+  const pass="test-only secret phrase",buf=await snapshot(source.client,pass),bad=Buffer.from(buf);
+  bad[bad.length-1]^=1;
+  await assert.rejects(restore(target,pass,bad));
+  await restore(target,pass,buf);
+  assert.equal((await target.client.execute("SELECT rating FROM bc_users WHERE id='g'")).rows[0].rating,1216);
+  assert.equal((await target.client.execute("SELECT * FROM bc_sessions")).rows.length,0);
+  await assert.rejects(restore(target,pass,buf),/empty/);
+});

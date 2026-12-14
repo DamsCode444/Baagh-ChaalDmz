@@ -25,13 +25,16 @@ const Multiplayer = (() => {
     OPPONENT_OFFLINE: "Both players must be connected for a rematch.", GAME_NOT_FINISHED: "Finish this match first.",
     RATE_LIMITED: "Too many requests. Please wait a moment.", SERVER_FULL: "The server is full. Try again later.",
     DATABASE_UNAVAILABLE: "The game could not be saved. Please try again.", STATE_CONFLICT: "The board changed. Please reconnect.",
-    DATABASE_TIMEOUT: "The database connection timed out. Check that the server's proxy is running, then retry.",
+    DATABASE_TIMEOUT: "The database connection timed out. Please retry.",
     SERVER_RESTARTING: "The server is restarting. Reconnecting…", TIMEOUT: "The connection is slow. Checking the latest board…",
     OFFLINE: "You are offline. Reconnecting…"
   };
   function notify() { for (const listener of listeners) listener(state); }
   function readSeat() {
-    try { return JSON.parse(sessionStorage.getItem(KEY) || "null"); } catch { return null; }
+    try {
+      const seat = JSON.parse(sessionStorage.getItem(KEY) || "null");
+      return seat?.event && !["room:watch","room:seat"].includes(seat.event) ? null : seat;
+    } catch { return null; }
   }
   function readLobby() {
     try {
@@ -53,12 +56,15 @@ const Multiplayer = (() => {
       saveSeat(result.credentials);
       if (result.requestId === lobbyRequest?.data.requestId) { saveLobby(null); state.error = ""; }
     }
-    if (result.player) state.playerId = result.player.id;
+    if (result.player) {
+      state.playerId = result.player.id;
+      state.side=result.player.side;
+    }
     if (result.room && (!state.room || state.room.code === result.room.code && result.room.version >= state.room.version)) {
       state.room = result.room;
       if (state.preview && (result.room.gameId !== state.preview.gameId || result.room.version > state.preview.baseVersion)) state.preview = null;
       const me = state.room.players.find(p => p.id === state.playerId);
-      state.side = me ? me.side : null;
+      state.side = me ? me.side : result.player?.side || (state.side==='spectator'?'spectator':null);
     }
     if (result.ok === false) state.preview = null;
     notify();
@@ -91,7 +97,7 @@ const Multiplayer = (() => {
   async function resume() {
     const currentOperation = ++operationId;
     state.busy = true; state.operation = "room:resume"; notify();
-    try { await raw("room:resume", credentials); state.error = ""; }
+    try { await raw(credentials.event || "room:resume", credentials.event?{roomId:credentials.roomId}:credentials); state.error = ""; }
     catch (error) {
       state.error = messages[error.message] || "Could not resume this room.";
       if (["ROOM_NOT_FOUND", "INVALID_SESSION", "ROOM_CLOSED"].includes(error.message)) {
@@ -101,7 +107,7 @@ const Multiplayer = (() => {
   }
   function ensureSocket() {
     if (socket || !state.available) return;
-    socket = io("https://baagh-chaaldmz.onrender.com", { autoConnect: false, reconnection: true, transports: ["websocket", "polling"], tryAllTransports: true });
+    socket = io(window.GAME_ORIGIN || window.location.origin, { autoConnect: false, withCredentials:true, reconnection: true, transports: ["websocket", "polling"], tryAllTransports: true });
     socket.on("connect", async () => {
       state.connected = true; state.error = ""; notify();
       if (enabled && credentials) await resume();
@@ -145,14 +151,19 @@ const Multiplayer = (() => {
       if (currentOperation !== operationId) return null;
       state.preview = null;
       state.error = messages[error.message] || (error.message === "SERVER_REQUIRED"
-        ? "Start the game with npm start to play online." : "The request failed. Please try again.");
+        ? "Online play is unavailable. Try a local game." : "The request failed. Please try again.");
+      if (error.message === "INVALID_SESSION" && credentials?.event === "room:seat") {
+        saveSeat(null); state.room=null; state.playerId=null; state.side=null;
+        socket.disconnect(); state.error="Sign in again to resume your ranked game from Player hub.";
+      }
       const lobby = event === "room:create" || event === "room:join";
       if (lobby) {
         if (error.message === "TIMEOUT") state.error = `${event === "room:create" ? "Creating" : "Joining"} the room could not be confirmed. Click Retry to recover the same request.`;
-        if (error.message === "DATABASE_UNAVAILABLE") state.error = `The room could not be ${event === "room:create" ? "created" : "joined"}. Check the server's database connection, then retry.`;
+        if (error.message === "DATABASE_UNAVAILABLE") state.error = `The room could not be ${event === "room:create" ? "created" : "joined"}. Please retry.`;
         if (!["TIMEOUT", "OFFLINE", "DATABASE_TIMEOUT", "DATABASE_UNAVAILABLE"].includes(error.message)) saveLobby(null);
       }
       notify();
+      if (event === "room:leave" && state.room?.players.some(p => p.id === state.playerId && p.left)) return null;
       if (error.message === "TIMEOUT" && !lobby && state.room && socket?.connected) {
         state.busy = false; state.pending = false; notify();
         try { await raw("room:sync", { roomId: state.room.code }); } catch { /* The next reconnect resynchronizes. */ }
@@ -174,25 +185,39 @@ const Multiplayer = (() => {
   }
   async function start() {
     enabled = true;
-    credentials = readSeat();
+    credentials ||= readSeat();
     lobbyRequest ||= readLobby();
     if (credentials) state.playerId = credentials.playerId;
     ensureSocket();
     try { await connect(); }
-    catch { if (enabled) { state.error = "Start the game with npm start to play online, or check your connection."; notify(); } }
+    catch { if (enabled) { state.error = "Could not connect. Retry or play offline."; notify(); } }
   }
   async function leave() {
     if (state.busy || state.pending) return false;
     if (state.room || credentials) {
       if (!socket?.connected) { state.error = "Reconnect before leaving your seat."; notify(); return false; }
-      const response = await command("room:leave", { roomId: state.room?.code || credentials.roomId });
-      if (!response && state.room) return false;
+      let response = await command("room:leave", { roomId: state.room?.code || credentials.roomId });
+      if (!response && socket?.connected && state.room && !state.room.players.some(p=>p.id===state.playerId && p.left))
+        response=await command("room:leave",{roomId:state.room.code});
+      if (!response && state.room && !state.room.players.some(p => p.id === state.playerId && p.left)) return false;
     }
     enabled = false; saveLobby(null); cancelConnect?.(); saveSeat(null); state.room = null; state.preview = null; state.playerId = null; state.side = null; state.error = "";
     socket?.disconnect(); state.connected = false; notify(); return true;
   }
   return {
     state, start, leave,
+    async openMatch(roomId,watch=false) {
+      if (state.room || state.pending || state.busy || lobbyRequest || credentials) return false;
+      const event = watch ? "room:watch" : "room:seat";
+      saveSeat({roomId,event});
+      const response=await command(event,{roomId});
+      if (!response && !state.room) saveSeat(null);
+      return !!response;
+    },
+    suspend() {
+      enabled = false; cancelConnect?.(); socket?.disconnect();
+      state.connected = false; state.room = null; state.preview = null; notify();
+    },
     async retry() {
       if (state.busy || state.pending) return;
       enabled = true; state.error = ""; notify();

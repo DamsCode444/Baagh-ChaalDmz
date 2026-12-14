@@ -44,6 +44,28 @@ test("board buttons support arrow navigation, labels and focus preservation", as
   assert.equal(win.document.activeElement.dataset.p, "13"); ui.click(13);
   assert.equal(win.document.activeElement.dataset.p, "13"); assert.equal(ui.state().board[13], "goat");
 });
+test("the last capture lands before the result and reduced motion skips the wait", async t=>{
+  for (const reduced of [false,true]) {
+    const ui=localUi(t), win=ui.win, mode=win.document.getElementById("mode");
+    mode.value="2p"; await mode.onchange();
+    win.matchMedia=()=>({matches:reduced});
+    ui.click(6);
+    win.eval("game.captured=4");
+    const animation={};
+    win.HTMLElement.prototype.animate=()=>animation;
+    ui.click(0);ui.click(12);
+    const overlay=win.document.getElementById("overlay");
+    assert.equal(ui.state().winner,"Tigers");
+    if(!reduced) {
+      assert.equal(overlay.style.display,"none");
+      win.eval("render()");
+      assert.equal(overlay.style.display,"none");
+      animation.onfinish();
+    }
+    assert.equal(overlay.style.display,"flex");
+  }
+});
+
 async function onlineUi(t, beforeConnect = () => {}) {
   const server = await createServer({ database: { url: ":memory:" }, rateLimits: false, logLevel: "silent" });
   beforeConnect(server);

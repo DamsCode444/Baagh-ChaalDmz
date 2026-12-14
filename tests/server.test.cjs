@@ -17,8 +17,8 @@ async function fixture(t, options = {}) {
   const server = await createServer({ database: { url: ":memory:" }, rateLimits: false, logLevel: "silent", ...options });
   const address = await server.listen(0, "127.0.0.1"), url = `http://127.0.0.1:${address.port}`, clients = [];
   t.after(async () => { for (const client of clients) client.disconnect(); await server.close(); });
-  async function client() {
-    const socket = io(url, { transports: ["websocket"], reconnection: false }); clients.push(socket);
+  async function client(cookie) {
+    const socket = io(url, { extraHeaders:cookie?{cookie}:{}, transports: ["websocket"], reconnection: false }); clients.push(socket);
     await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("connect_error", reject); });
     socket.on("room:state", room => { socket.room = room; });
     return socket;
@@ -46,7 +46,7 @@ test("server logs trace socket requests through the database and completion with
   const join = lobbyIntent({ roomId: created.room.code, name: "Private Guest" });
   const joined = await request(guest, "room:join", join); assert(joined.ok);
   const receipt = records.find(row => row.message === "request.received" && row.event === "room:join");
-  assert(receipt); assert.equal(receipt.socket, guest.id); assert.equal(receipt.room, created.room.code);
+  assert(receipt); assert.equal(receipt.socket, guest.id); assert.notEqual(receipt.room,created.room.code); assert.match(receipt.room,/^[a-f0-9]{12}$/);
   assert.equal(receipt.request, crypto.createHash("sha256").update(join.requestId).digest("hex").slice(0, 12));
   const flow = records.filter(row => row.trace === receipt.trace);
   assert.deepEqual(flow.map(row => row.message), ["request.received", "request.started", "database.started",
@@ -411,4 +411,28 @@ test("unfinished lobby intents recover the same private seats after a server res
   assert.deepEqual(recoveredJoin.credentials, joined.credentials);
   assert.equal(recoveredJoin.room.status, "active"); assert.equal(recoveredJoin.room.players.length, 2);
   assert.equal(second.server.service.rooms.size, 1);
+});
+
+test("disconnect save failure retries at the original deadline, before accepting resignation", async t => {
+  let now = 1000;
+  const f = await fixture(t,{now:()=>now, graceMs:100, sweepIntervalMs:60000}), p = await pair(f);
+  const save = f.server.store.save.bind(f.server.store);
+  f.server.store.save = async () => { throw Error("storage offline"); };
+  p.b.disconnect();
+  await waitFor(() => f.server.service.losses.size === 1);
+  await f.server.service.drain();
+  assert.equal((await fetch(f.url + "/ready")).status,503);
+  f.server.store.save = save;
+  now = 1100;
+  const reply = await request(p.a,"game:resign",{roomId:p.room.code,gameId:p.room.gameId});
+  assert.equal(reply.error,"ROOM_NOT_ACTIVE");
+  assert.equal(reply.room.game.winner,"Goats");
+  assert.equal(reply.room.game.resultReason,"disconnect");
+  assert.equal((await fetch(f.url + "/ready")).status,200);
+});
+test("leaving an empty lobby releases capacity and can be retried", async t => {
+  const f = await fixture(t), a = await f.client();
+  const roomId = (await request(a,"room:create",{side:"goat"})).room.code;
+  for(let i=0;i<2;i++) assert((await request(a,"room:leave",{roomId})).ok);
+  assert.equal(f.server.service.rooms.size,0);
 });

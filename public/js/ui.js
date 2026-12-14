@@ -9,13 +9,13 @@ const WORDS = {
   moveTiger: "move a tiger",
 
   // vs Computer: the messages speak to YOU
-  yourTurn: (ic, action) => `Your turn (${ic}): ${action}`,
-  thinking: ic => `Computer (${ic}) is thinking…`,
+  yourTurn: (ic, action) => `Your turn · ${action}`,
+  thinking: ic => `Computer is thinking…`,
   youWin:   ic => `You (${ic}) win!`,
   youLose:  ic => `You (${ic}) lose`,
 
   // 2 players: neutral wording
-  turn2p: (ic, side, action) => `${ic} ${side}: ${action}`,
+  turn2p: (ic, side, action) => `${side}: ${action}`,
   win: who => `${who} win!`,
 
   draw: "Draw: same position repeated",
@@ -31,14 +31,13 @@ const WORDS = {
 const $ = id => document.getElementById(id);
 const cssVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim().replace(/^["']|["']$/g, "");
 const icon = side => cssVar(`--${side}-icon`) || side;       // icons come from theme.css
-const popupDelay = () => (window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches) ? 0
-                       : parseFloat(cssVar("--anim-popup-delay")) || 0;   // timing comes from theme.css (in ms)
+
 
 // ---- what the screen remembers (the game itself lives in `game`) ----
 const localMatch = new GameController.LocalMatch();
 let game, selected = null, thinking = false, popupClosed = false;
 let animate = null;      // the move to animate on the NEXT render (set right after a move, then cleared)
-let popupTimer = null;
+
 let computerTimer = null, generation = 0, focusPoint = 12, returnFocus = null, boardSignature = null;
 let previousMode = $("mode").value, seenGameId = null, seenMoveNumber = 0;
 
@@ -59,15 +58,15 @@ function newGame() {
 }
 
 function resetLocal() {
-  clearTimeout(computerTimer); computerTimer = null; generation++; thinking = false;
-  clearTimeout(popupTimer); animate = null;
+  clearTimeout(computerTimer); computerTimer = null; generation++; thinking = false; cpuWorker?.terminate(); cpuWorker = null;
+  clearEffect(); animate = null;
   game = localMatch.reset();
   selected = null; popupClosed = false; seenGameId = null; seenMoveNumber = 0;
   render();
   maybeComputerMove();
 }
 
-// Make a move for whoever's turn it is (human or computer). Saves a snapshot first, for Undo.
+// Make a move for whoever's turn it is (human or computer). Local games retain actions for undo.
 function playMove(m) {
   if (isOnline()) { selected = null; Multiplayer.move(m.from, m.to); return; }
   m = localMatch.play(m);
@@ -92,21 +91,36 @@ function onPointClick(p) {
   maybeComputerMove();
 }
 
+let cpuWorker;
 function maybeComputerMove() {
   if (!isComputerTurn() || thinking) return;
   thinking = true;
-  const scheduledGeneration = generation;
-  computerTimer = setTimeout(() => {
-    if (generation !== scheduledGeneration) return;
-    computerTimer = null;
-    thinking = false;
-    if (isComputerTurn()) {
-      const move = AI.chooseMove(game, game.turn, Number($("level").value));
-      if (move) playMove(move);
-    }
-    render();
-    maybeComputerMove();
-  }, 600);                                                      // a bit longer than the move animations
+  const id = generation, depth = Number($("level").value);
+  const workerAvailable = typeof Worker === "function";
+  const due = performance.now() + (workerAvailable ? 310 : 600);
+  function ready(move) {
+    if (id !== generation) return;
+    computerTimer = setTimeout(() => {
+      if (id !== generation) return;
+      thinking = false;
+      if (isComputerTurn() && move) playMove(move);
+      render();
+    }, Math.max(0, due - performance.now()));
+  }
+  function fallback() {
+    if (id === generation) ready(AI.chooseMove(game, game.turn, Math.min(2, depth)));
+  }
+  if (!workerAvailable) return fallback();
+  try {
+    cpuWorker ||= new Worker("js/ai-worker.js");
+    cpuWorker.onmessage = ({data}) => { if (data.id === generation) ready(data.move); };
+    const worker=cpuWorker;
+    worker.onerror = () => {
+      if (worker!==cpuWorker || id!==generation) return;
+      worker.terminate(); cpuWorker = null; fallback();
+    };
+    cpuWorker.postMessage({id, game, depth});
+  } catch { fallback(); }
 }
 
 // Undo goes back to a snapshot where it's YOUR turn (so against the computer it undoes both moves).
@@ -117,7 +131,7 @@ function findUndoIndex() {
 function undo() {
   const i = findUndoIndex();
   if (i < 0) return;
-  game = localMatch.undo(i);
+  clearEffect(); game = localMatch.undo(i);
   selected = null; popupClosed = false;
   render();
 }
@@ -126,13 +140,14 @@ function undo() {
 function resultForMe() {
   if (!game.winner) return null;
   if (game.winner === "Draw") return "draw";
-  if (!vsComputer() && !isOnline()) return "win";
+  if ((!vsComputer() && !isOnline()) || Multiplayer.state.side==="spectator") return "win";
   return (game.winner === "Tigers" ? "tiger" : "goat") === (isOnline() ? Multiplayer.state.side : $("mySide").value) ? "win" : "lose";
 }
 
 function statusText(result) {
   const vs = vsComputer() || isOnline(), me = isOnline() ? Multiplayer.state.side : $("mySide").value;
-  if (result === "draw") return WORDS.draw;
+  if (result === "draw") return game.resultReason === "abandoned" ? "Draw - Both players disconnected" : WORDS.draw;
+  if (isOnline() && me==="spectator") return result ? WORDS.win(game.winner) : "Watching - "+game.turn+" to play";
   if (result) return !vs ? WORDS.win(game.winner) : (result === "win" ? WORDS.youWin : WORDS.youLose)(icon(me));
   if (isOnline()) {
     const state = Multiplayer.state;
@@ -143,7 +158,7 @@ function statusText(result) {
     if (state.room.status === "paused") return "Match paused — waiting for reconnection";
     if (state.room.status === "closed") return "Room closed";
     if (state.pending) return "Confirming your move…";
-    if (game.turn !== state.side) return `Opponent's turn (${icon(game.turn)})`;
+    if (game.turn !== state.side) return `Opponent’s turn · ${icon(game.turn)}`;
   }
   if (isComputerTurn()) return WORDS.thinking(icon(game.turn));
   const action = game.turn === "tiger" ? WORDS.moveTiger : game.goatsInHand > 0 ? WORDS.placeGoat : WORDS.moveGoat;
@@ -157,45 +172,121 @@ function setResult(el, result) { if (result) el.dataset.result = result; else de
 // ---- drawing: builds simple HTML elements; the CSS decides how they look ----
 const place = p => `left:${(p % 5) * 25}%;top:${Math.floor(p / 5) * 25}%`;
 
-function render() {
-  const focused = document.activeElement?.dataset?.p;
-  const anim = animate; animate = null;           // the move to animate (only right after a move; undo/select never animate)
-  let lines = "", points = "", pieces = "";
-  const moves = selected === null ? [] : Rules.movesFrom(game, selected);
-  const last = game.lastMove;
-
-  for (let p = 0; p < 25; p++) {
-    for (const q of Rules.adj[p])
-      if (q > p) lines += `<line x1="${(p % 5) * 25}" y1="${Math.floor(p / 5) * 25}" x2="${(q % 5) * 25}" y2="${Math.floor(q / 5) * 25}"/>`;
-
-    const m = moves.find(mv => mv.to === p);
-    let cls = "point";
-    if (m)                          cls += m.over !== null ? " capture" : " move";
-    if (last && last.to === p)      cls += " last-to";
-    if (last && last.from === p)    cls += " last-from";
-    const label = `Row ${Math.floor(p / 5) + 1}, column ${p % 5 + 1}: ${game.board[p] || "empty"}${m ? m.over !== null ? ", capture available" : ", legal move" : ""}`;
-    points += `<button type="button" class="${cls}" style="${place(p)}" data-p="${p}" tabindex="${focusPoint === p ? 0 : -1}" aria-label="${label}" aria-pressed="${selected === p}" aria-disabled="${!canPlay()}"></button>`;
-
-    if (game.board[p]) {
-      let cls = `piece ${game.board[p]}${selected === p ? " selected" : ""}`, vars = "";
-      if (anim && anim.to === p) {                                           // the piece that just moved
-        cls += anim.from === null ? " drop" : anim.over !== null ? " hop" : " slide";
-        if (anim.from !== null) vars = `;--fx:${(anim.from % 5) * 25}%;--fy:${Math.floor(anim.from / 5) * 25}%`;   // where it came from
-      }
-      pieces += `<div class="${cls}" style="${place(p)}${vars}"></div>`;
+const grid = $("grid");
+const reduced = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+const tokens = new Map();
+const buttons = [];
+let lines = "", effect = null, audio;
+for (let p=0; p<25; p++) {
+  for (const q of Rules.adj[p]) if (q>p)
+    lines += `<line x1="${p%5*25}" y1="${Math.floor(p/5)*25}" x2="${q%5*25}" y2="${Math.floor(q/5)*25}"/>`;
+}
+grid.innerHTML = '<svg class="lines" aria-hidden="true" viewBox="0 0 100 100">'+lines+'</svg>';
+for (let p=0; p<25; p++) {
+  const el = document.createElement("button");
+  el.type = "button"; el.dataset.p = p; el.style.cssText = place(p);
+  grid.append(el); buttons.push(el);
+}
+function soundOn() { return $("sound").getAttribute("aria-pressed") === "true"; }
+function setSound(value) {
+  $("sound").textContent = value ? "Sound on" : "Sound off";
+  $("sound").setAttribute("aria-pressed",String(value));
+}
+try { setSound(localStorage.getItem("sound")==="on"); } catch { setSound(false); }
+document.addEventListener("click", () => {
+  if (soundOn() && window.AudioContext) { audio ||= new AudioContext(); audio.resume(); }
+});
+$("sound").onclick = () => {
+  setSound(!soundOn());
+  try { localStorage.setItem("sound",soundOn()?"on":"off"); } catch {}
+};
+function tap(freq, delay=0) {
+  if (!soundOn() || !audio) return;
+  const tone = audio.createOscillator(), volume = audio.createGain(), t = audio.currentTime + delay;
+  tone.type = "triangle"; tone.frequency.setValueAtTime(freq,t);
+  tone.frequency.exponentialRampToValueAtTime(freq*.74,t+.1);
+  volume.gain.setValueAtTime(.09,t); volume.gain.exponentialRampToValueAtTime(.0001,t+.14);
+  tone.connect(volume).connect(audio.destination); tone.start(t); tone.stop(t+.15);
+}
+function clearEffect() {
+  effect = null;
+  grid.querySelectorAll(".dying,.fleck").forEach(el=>el.remove());
+  for (const el of tokens.values()) el.getAnimations?.().forEach(a=>a.cancel());
+}
+function landed(run) {
+  if (run !== effect || !run.done || run.played || (isOnline() && Multiplayer.state.preview)) return;
+  run.played = true;
+  tap(run.capture ? 200 : 405);
+  if (game.winner) { tap(552,.14); tap(736,.26); }
+  if (run.capture && !reduced()) {
+    $("captured").closest(".stat").animate?.([{scale:1},{scale:1.09},{scale:1}],160);
+    for (const [x,y] of [[-18,-12],[15,-16],[19,9],[-13,16]]) {
+      const dot = document.createElement("i"); dot.className="fleck"; dot.style.cssText = place(run.to); grid.append(dot);
+      const a = dot.animate?.([{opacity:1},{opacity:0,transform:`translate(${x}px,${y}px)`}],200);
+      if (a) a.onfinish = () => dot.remove(); else dot.remove();
     }
   }
-  if (anim && anim.over !== null) pieces = `<div class="piece goat dying" style="${place(anim.over)}"></div>` + pieces;   // the captured goat fades out
-  const signature = JSON.stringify([game.board, selected, game.lastMove, canPlay()]);
-  if (signature !== boardSignature || anim) {
-    $("grid").innerHTML = `<svg class="lines" viewBox="0 0 100 100" preserveAspectRatio="none">${lines}</svg>${points}${pieces}`;
-    boardSignature = signature;
-    if (focused !== undefined) $("grid").querySelector(`[data-p="${focused}"]`)?.focus();
+}
+function patchBoard(anim) {
+  const playable = canPlay(), signature = JSON.stringify([game.board, selected, game.lastMove, playable, focusPoint]);
+  if (boardSignature === signature && !anim) return;
+  boardSignature = signature;
+  if (anim) {
+    clearEffect();
+    if (anim.from !== null && tokens.has(anim.from)) {
+      const el = tokens.get(anim.from); tokens.delete(anim.from); tokens.set(anim.to,el);
+    }
   }
+  const moves = selected === null ? [] : Rules.movesFrom(game,selected);
+  buttons.forEach((el,p) => {
+    const move = moves.find(m=>m.to===p), kind = game.board[p];
+    el.className = "point" + (move ? move.over === null ? " move" : " capture" : "") +
+      (game.lastMove?.from === p ? " last-from" : "");
+    el.tabIndex = p === focusPoint ? 0 : -1;
+    el.setAttribute("aria-pressed",String(selected===p)); el.setAttribute("aria-disabled",String(!playable));
+    el.setAttribute("aria-label",`Row ${Math.floor(p/5)+1}, column ${p%5+1}: ${kind||"empty"}${move ? move.over===null ? ", legal move" : ", capture available" : ""}`);
+    let piece = tokens.get(p);
+    if (piece && (!kind || !piece.classList.contains(kind))) {
+      tokens.delete(p);
+      if (anim?.over===p && !reduced()) {
+        piece.className="piece goat dying"; piece.onanimationend=event=>event.currentTarget.remove();
+      } else piece.remove();
+      piece=null;
+    }
+    if (!kind) return;
+    if (!piece) {
+      piece = document.createElement("div"); piece.setAttribute("aria-hidden","true");
+      grid.append(piece); tokens.set(p,piece);
+    }
+    piece.style.cssText=place(p);
+    piece.className="piece "+kind+(selected===p?" selected":"")+(game.lastMove?.to===p?" last-destination":"");
+  });
+  if (!anim) return;
+  const {from,to,over} = anim, piece=tokens.get(to), capture=over!==null;
+  const run = effect = {capture,to,done:false,played:false};
+  piece.classList.add(from===null ? "drop" : capture ? "hop" : "slide");
+  const dx = (from%5-to%5)*20.5, dy = (Math.floor(from/5)-Math.floor(to/5))*20.5;
+  const frames = from===null ? [{scale:1.12,opacity:0},{scale:.97,offset:.75},{scale:1,opacity:1}] :
+    [{translate:`${dx}cqw ${dy}cqw`}, ...(capture ? [{translate:`${dx/2}cqw ${dy/2-3}cqw`,scale:1.1,offset:.5}] : []), {translate:"0 0",scale:1}];
+  const animation = !reduced() && piece.animate?.(frames,{duration:from===null?165:capture?300:180,easing:capture?"ease-in-out":"cubic-bezier(.22,.75,.2,1)"});
+  function complete() {
+    run.done=true;
+    if (run!==effect) return;
+    landed(run);
+    if (game.winner) updatePopup(resultForMe());
+  }
+  if (animation) animation.onfinish=complete; else complete();
+}
+
+function render() {
+  const anim = animate; animate=null;
+  patchBoard(anim);
+  if (effect) landed(effect);
 
   // status line + turn banner colour
   const result = resultForMe();
-  $("status").textContent = statusText(result);
+  const text = statusText(result);
+  if ($("status").textContent !== text) $("status").textContent = text;
 
   // side panel
   $("phaseLine").textContent = game.winner ? "Game over" : game.goatsInHand > 0 ? "Placement phase" : "Movement phase";
@@ -205,17 +296,10 @@ function render() {
   $("inHand").textContent   = game.goatsInHand;
   $("onBoard").textContent  = game.board.filter(v => v === "goat").length;
   $("captured").textContent = game.captured;
-  if (anim && anim.over !== null) {                            // bump the counter when a goat is captured
-    const tile = $("captured").closest(".stat");
-    tile.classList.remove("bump"); void tile.offsetWidth; tile.classList.add("bump");
-  }
   $("undo").disabled        = findUndoIndex() < 0;
   renderOnline();
 
-  // game-over popup: after a move, wait a moment so you can watch the last move first
-  clearTimeout(popupTimer);
-  if (anim && game.winner) popupTimer = setTimeout(() => updatePopup(result), popupDelay());
-  else updatePopup(result);
+  if (!game.winner || !effect || effect.done) updatePopup(result);
 }
 
 function updatePopup(result) {
@@ -224,12 +308,14 @@ function updatePopup(result) {
   $("overlay").style.display = showPopup ? "flex" : "none";
   setResult($("popup"), showPopup ? result : null);
   if (showPopup) {
-    $("overTitle").textContent = result === "draw" ? "Draw" : vsComputer() || isOnline() ? statusText(result) : `${icon(game.winner === "Tigers" ? "tiger" : "goat")} ${WORDS.win(game.winner)}`;
+    $("overTitle").textContent = result === "draw" ? "Draw" : vsComputer() || isOnline() ? statusText(result) : WORDS.win(game.winner);
     $("overMsg").textContent = game.winner === "Draw" ? WORDS.over.draw
       : game.winner === "Goats" ? WORDS.over.trapped
       : game.captured >= Rules.config.capturesToWin ? WORDS.over.captured : WORDS.over.stuck;
-    if (game.resultReason === "resignation") $("overMsg").textContent = result === "win" ? "Your opponent resigned." : "You resigned.";
+    if (game.resultReason === "resignation") $("overMsg").textContent = Multiplayer.state.side==="spectator" ?
+      (game.winner==="Tigers" ? "Goats resigned." : "Tigers resigned.") : result === "win" ? "Your opponent resigned." : "You resigned.";
     if (game.resultReason === "disconnect") $("overMsg").textContent = "The reconnect window ended.";
+    if (game.resultReason === "timeout") $("overMsg").textContent = "Time expired.";
     if (game.resultReason === "abandoned") $("overMsg").textContent = "Both players disconnected.";
     if (!wasOpen) { returnFocus = document.activeElement; $("overClose").focus(); }
   } else if (wasOpen) {
@@ -247,22 +333,30 @@ function canPlay() {
 
 function canRematch() {
   const state = Multiplayer.state;
-  return state.connected && !state.busy && !state.pending && state.room?.status === "finished"
+  return !state.room?.clock && state.connected && !state.busy && !state.pending && state.room?.status === "finished"
     && state.room.players.every(p => p.connected && !p.left) && !state.room.rematchVotes.includes(state.playerId);
 }
 
 function renderOnline() {
   const online = isOnline(), state = Multiplayer.state, room = state.room;
+  document.body.classList.toggle("lobby",online && !room);
+  for(const link of document.querySelectorAll(".dashLink")){
+    const keepGame=online&&room&&["active","waiting","paused"].includes(room.status);
+    link.target=keepGame?"_blank":"_self";
+    link.rel="noopener";
+    link.title=keepGame?"Open dashboard in a new tab and keep the game connected":"Player dashboard";
+  }
   $("onlinePanel").hidden = !online;
   $("undo").hidden = online;
   $("new").hidden = online && !room;
   $("new").textContent = online ? "Request rematch" : "New game";
   $("new").disabled = online && !canRematch();
   $("overNew").textContent = online ? "Request rematch" : "New game";
+  $("overNew").hidden = false;
   $("overNew").disabled = online && !canRematch();
   $("mode").disabled = online && (state.busy || state.pending);
   if (!online) return;
-  $("connectionStatus").textContent = state.connected ? state.busy ? roomOperationText() : "Connected" : state.available ? "Connecting to server…" : "Start with npm start for online play";
+  $("connectionStatus").textContent = state.connected ? state.busy ? roomOperationText() : "Connected" : state.available ? "Connecting to server…" : "Online play unavailable";
   $("connectionStatus").dataset.connected = String(state.connected);
   $("retryConnection").hidden = state.connected && !state.error;
   $("retryConnection").disabled = state.busy || state.pending;
@@ -270,6 +364,11 @@ function renderOnline() {
   $("createRoom").disabled = $("joinRoom").disabled = !state.connected || state.busy || state.pending;
   $("networkError").textContent = state.error; $("networkError").hidden = !state.error;
   if (!room) return;
+  $("copyInvite").hidden = false;
+  const copyLabel = room.clock ? "Copy spectator link" : "Copy invite link";
+  $("copyInvite").dataset.label = copyLabel;
+  $("resign").hidden = state.side==="spectator";
+  $("new").hidden = $("overNew").hidden = !!room.clock;
   $("activeRoomCode").textContent = room.code;
   $("playerList").textContent = room.players.map(p => `${p.id === state.playerId ? "You" : p.name} · ${p.side === "goat" ? "Goats" : "Tigers"} · ${p.left ? "Left" : p.connected ? "Connected" : "Disconnected"}`).join("\n");
   const voted = room.rematchVotes.includes(state.playerId);
@@ -277,10 +376,15 @@ function renderOnline() {
     : room.status === "paused" ? "Your seat is reserved while reconnecting. Play resumes when both players return."
     : room.status === "finished" ? voted ? "Rematch requested. Waiting for your opponent." : room.players.some(p => p.left) ? "Your opponent left. Leave this room to create another." : "Both players can request a rematch to play again and swap sides."
     : "You control your assigned side. Leaving or switching modes resigns this match.";
+  if (room.clock) $("roomHelp").textContent = state.side==="spectator" ? "Watching a public match" :
+    room.status==="finished" ? "Game saved to your history." : "Ranked - Your clock keeps running if you disconnect.";
   $("resign").disabled = !state.connected || state.busy || state.pending || !["active", "paused"].includes(room.status);
   $("leaveRoom").disabled = !state.connected || state.busy || state.pending;
-  const url = new URL(window.location.href); url.search = ""; url.searchParams.set("room", room.code); url.hash = "";
-  $("inviteLink").value = url.href;
+  const url = new URL(window.location.href); url.search = ""; url.searchParams.set(room.clock?"watch":"room", room.code); url.hash = "";
+  if ($("inviteLink").value !== url.href) {
+    $("copyInvite").textContent = copyLabel; $("inviteFallback").hidden = true;
+    $("inviteLink").value = url.href;
+  }
 }
 
 Multiplayer.subscribe(state => {
@@ -288,18 +392,19 @@ Multiplayer.subscribe(state => {
   if (state.room) {
     const displayedGame = state.preview?.game || state.room.game;
     const moveNumber = state.preview?.moveNumber ?? state.room.moveNumber;
+    if (moveNumber < seenMoveNumber || seenGameId !== state.room.gameId) clearEffect();
     if (seenGameId !== state.room.gameId) { popupClosed = false; selected = null; animate = null; }
     else if (moveNumber > seenMoveNumber) { animate = displayedGame.lastMove; selected = null; }
     seenGameId = state.room.gameId; seenMoveNumber = moveNumber;
     game = { ...displayedGame, positionCounts: {} };
   } else if (seenGameId) {
-    game = Rules.newGame(); seenGameId = null; seenMoveNumber = 0; popupClosed = false; selected = null;
+    clearEffect(); game = Rules.newGame(); seenGameId = null; seenMoveNumber = 0; popupClosed = false; selected = null;
   }
   render();
 });
 
 // ---- start-up ----
-document.querySelectorAll("[data-icon]").forEach(el => el.textContent = `${icon(el.dataset.icon)} ${el.textContent}`.trim());
+
 document.querySelectorAll("[data-rule]").forEach(el => el.textContent = Rules.config[el.dataset.rule]);
 
 $("grid").addEventListener("click", e => { const pt = e.target.closest(".point"); if (pt) onPointClick(Number(pt.dataset.p)); });
@@ -321,34 +426,70 @@ $("overNew").onclick = newGame;
 $("overClose").onclick = () => { popupClosed = true; render(); };
 $("mode").onchange = async () => {
   const mode = $("mode").value;
-  if (previousMode === "online" && !await Multiplayer.leave()) { $("mode").value = "online"; render(); return; }
+  if (previousMode === "online") {
+    const state = Multiplayer.state;
+    if (!state.connected) Multiplayer.suspend();
+    else {
+      $("mode").value = "online";
+      if (["active","paused"].includes(state.room?.status) && state.side !== "spectator" &&
+          !confirm("Switching modes will resign this game. Continue?")) return;
+      if (!await Multiplayer.leave()) { render(); return; }
+      $("mode").value = mode;
+    }
+  }
   previousMode = mode; resetLocal();
   if (mode === "online") Multiplayer.start();
 };
 $("mySide").onchange = newGame;
-if (window.innerWidth > 1100) $("about").open = true;   // show the rules on wide screens
+if (window.innerWidth >= 1296) $("about").open = true;   // show the rules on wide screens
 
 $("createRoom").onclick = () => Multiplayer.create($("roomSide").value, $("playerName").value);
 $("retryConnection").onclick = () => Multiplayer.retry();
 $("joinForm").onsubmit = e => { e.preventDefault(); Multiplayer.join($("roomCode").value, $("playerName").value); };
 $("resign").onclick = () => Multiplayer.resign();
-$("leaveRoom").onclick = async () => { if (await Multiplayer.leave()) { resetLocal(); Multiplayer.start(); } };
+for (const link of document.querySelectorAll(".dashLink")) {
+  link.addEventListener("click", async event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+        !isOnline() || Multiplayer.state.room?.status !== "finished") return;
+    event.preventDefault();
+    if (await Multiplayer.leave()) location.assign(link.href);
+  });
+}
+$("leaveRoom").onclick = async () => {
+  if (["active","paused"].includes(Multiplayer.state.room?.status) && Multiplayer.state.side !== "spectator" &&
+      !confirm("Leave and resign this game?")) return;
+  if (await Multiplayer.leave()) { history.replaceState(null,"",location.pathname); inviteMode(false); resetLocal(); Multiplayer.start(); } };
+let copyTimer;
 $("copyInvite").onclick = async () => {
-  try { await navigator.clipboard.writeText($("inviteLink").value); $("copyInvite").textContent = "Invite copied"; }
+  try { await navigator.clipboard.writeText($("inviteLink").value); $("copyInvite").textContent = "Invite copied";
+    clearTimeout(copyTimer); copyTimer = setTimeout(() => $("copyInvite").textContent = $("copyInvite").dataset.label, 2000); }
   catch { $("inviteFallback").hidden = false; $("inviteLink").focus(); $("inviteLink").select(); }
 };
 $("popup").addEventListener("keydown", e => {
   if (e.key === "Escape") { e.preventDefault(); popupClosed = true; render(); }
   if (e.key === "Tab") {
-    const buttons = [...$("popup").querySelectorAll("button:not(:disabled)")];
+    const buttons = [...$("popup").querySelectorAll("button:not(:disabled):not([hidden])")];
     const first = buttons[0], last = buttons[buttons.length - 1];
     if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   }
 });
+const watchCode = new URLSearchParams(location.search).get("watch");
 const invitedRoom = new URLSearchParams(window.location.search).get("room");
-if (invitedRoom || Multiplayer.hasSavedSeat()) {
+const params=new URLSearchParams(location.search);
+const rankedCode=params.get('seat');
+if(params.has('rules')) { $('about').open=true; $('about').scrollIntoView?.(); }
+if (rankedCode || params.get('mode')==='online' || watchCode || invitedRoom || Multiplayer.hasSavedSeat()) {
   $("mode").value = "online"; previousMode = "online"; if (invitedRoom) $("roomCode").value = invitedRoom.toUpperCase();
 }
 resetLocal();
-if (isOnline()) Multiplayer.start();
+if (isOnline()) Multiplayer.start().then(()=>{
+  if((watchCode||rankedCode) && !Multiplayer.hasSavedSeat()) Multiplayer.openMatch(watchCode||rankedCode,!!watchCode);
+});
+
+function inviteMode(on) {
+  $("inviteHeading").hidden = $("otherRoom").hidden = !on;
+  document.querySelectorAll(".createOnly").forEach(el => el.hidden = on);
+}
+if (invitedRoom) inviteMode(true);
+$("otherRoom").onclick = () => inviteMode(false);

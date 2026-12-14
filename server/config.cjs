@@ -11,6 +11,8 @@ function positive(value, fallback, name) {
 function loadConfig() {
   const root = path.resolve(__dirname, "..");
   dotenv.config({ path: path.join(root, ".env"), quiet: true });
+  if (process.env.SERVER_ROLE && !["owner","viewer"].includes(process.env.SERVER_ROLE))
+    throw Object.assign(Error(),{code:"INVALID_SERVER_ROLE"});
   let url = process.env.DATABASE_URL || process.env.TURSO_DATABASE_URL || process.env.turbo_db_url;
   const authToken = process.env.TURSO_AUTH_TOKEN || process.env.turbo_db_token;
   if (!url) {
@@ -22,6 +24,8 @@ function loadConfig() {
     fs.mkdirSync(path.dirname(fileURLToPath(url)), { recursive: true });
   }
   return {
+    redisUrl: process.env.REDIS_URL, redisPrefix:process.env.REDIS_PREFIX,
+    viewer:process.env.SERVER_ROLE==="viewer",
     root, database: { url, authToken, proxyUrl: process.env.DATABASE_PROXY_URL,
       useSystemProxy: process.env.DATABASE_USE_SYSTEM_PROXY !== "false",
       requestTimeoutMs: positive(process.env.DATABASE_REQUEST_TIMEOUT_MS, 5000, "DATABASE_REQUEST_TIMEOUT_MS") },
@@ -30,6 +34,7 @@ function loadConfig() {
     logFile: process.env.LOG_FILE ? path.resolve(root, process.env.LOG_FILE) : path.join(root, ".data", "server.log"),
     graceMs: positive(process.env.RECONNECT_GRACE_MS, 90000, "RECONNECT_GRACE_MS"),
     roomTtlMs: positive(process.env.ROOM_TTL_MS, 86400000, "ROOM_TTL_MS"),
+    trustedProxies:(process.env.TRUSTED_PROXY_IPS || "").split(",").map(s => s.trim()).filter(Boolean),
     allowedOrigins: (process.env.ALLOWED_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean)
   };
 }

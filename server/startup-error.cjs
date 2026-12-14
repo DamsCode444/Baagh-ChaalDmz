@@ -7,6 +7,9 @@ function startupError(error, config = {}) {
     pending.push(current.cause, ...(Array.isArray(current.errors) ? current.errors : []));
   }
   const codes = new Set(errors.map(item => item.code));
+  if (codes.has("INVALID_MAIL_SETTINGS")) return "Check SMTP_HOST, SMTP_PORT, SMTP_FROM, credentials and PUBLIC_BASE_URL. Production requires SMTP and an HTTPS site URL.";
+  if (codes.has("VIEWER_REQUIRES_REDIS")) return "Set REDIS_URL to run a spectator replica.";
+  if (codes.has("REDIS_UNAVAILABLE")) return "Could not connect to Redis. Check REDIS_URL.";
   if (codes.has("EADDRINUSE")) return `Port ${config.port || 3000} is already in use. Close the existing game server or set PORT to another number in .env.`;
   if (codes.has("INVALID_DATABASE_PROXY")) return "Invalid database proxy setting. Use an http:// or https:// proxy URL, or set DATABASE_PROXY_URL=direct.";
   if (errors.some(item => item.name === "TimeoutError") || [...codes].some(code => /^(UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_SOCKET|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND)$/.test(code))) {
